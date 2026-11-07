@@ -168,6 +168,10 @@ DEFAULT_SETTINGS = {
     "pill_pos": "bottom",
     "autostart": False,
     "idle_pill": True,
+    # take state shows on the NotchPixel island instead of the floating bar;
+    # the bar comes back by itself whenever the island is not answering.
+    # Read once at startup.
+    "notch_mode": True,
     "audio_enhance": True,
 }
 
@@ -938,6 +942,115 @@ def _load_pill_html():
 
 
 PILL_HTML = _load_pill_html()
+
+
+# ---- NotchPixel island: take state lives there instead of on the bar ----
+
+NOTCH_PORT = 47823
+NOTCH_TIMEOUT_S = 0.3
+NOTCH_PROBE_S = 2        # how often a quiet island is checked
+NOTCH_FRESH_S = 5        # "answered recently"; older than this, the bar is back
+NOTCH_ERROR_HOLD_S = 6   # the bar's failure hold; then the row clears
+# A row only shows in the island's Agents tab; a notice is what opens the bubble.
+# Notices last about 5s and replace each other, so a long take keeps re-sending.
+NOTCH_NOTICE_EVERY_S = 4
+_NOTCH_EVENTS = {
+    "recording": ("working", "Listening"),
+    "transcribing": ("thinking", "Transcribing"),
+    "cleaning": ("thinking", "Cleaning up"),
+    "idle": ("end", ""),
+}
+
+
+def _notch_event(state, detail=""):
+    """Engine state -> (event, detail) for the island, None if it has no row."""
+    if state == "error":
+        return "error", (detail or "Error")[:120]
+    return _NOTCH_EVENTS.get(state)
+
+
+class Notch:
+    """Talks to NotchPixel's loopback endpoint from ONE daemon thread: send()
+    can never delay the hotkey path, and states arrive in order. With a thread
+    per post, the `end` of a short tap could overtake its `working` and leave
+    "Listening" stuck on the island."""
+
+    def __init__(self, port=NOTCH_PORT, on_down=None):
+        self.url = f"http://127.0.0.1:{port}/agent"
+        self.notify_url = f"http://127.0.0.1:{port}/notify"
+        self.on_down = on_down
+        self.ok_at = 0.0
+        self._clear_at = 0
+        self._held_notice = ""
+        self._http = requests.Session()
+        self._http.trust_env = False    # loopback must never go via a proxy
+        self._q = queue.Queue()
+        # clears a row a crash left behind, and is the first liveness check
+        self._q.put(("end", ""))
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def send(self, state, detail=""):
+        msg = _notch_event(state, detail)
+        if msg:
+            self._q.put(msg)
+
+    def alive(self):
+        return time.time() - self.ok_at < NOTCH_FRESH_S
+
+    def _ask(self, method, **kw):
+        """The island's response, or None if it did not answer. Never raises."""
+        try:
+            return self._http.request(method, self.url,
+                                      timeout=NOTCH_TIMEOUT_S, **kw)
+        except Exception:
+            return None
+
+    def _mark(self, ok):
+        # ponytail: one miss counts as down, so a loopback call over 300ms
+        # flashes the bar for a probe cycle. Require two misses if it ever does.
+        if ok:
+            self.ok_at = time.time()
+        elif self.ok_at:
+            self.ok_at = 0.0
+            if self.on_down:
+                try:
+                    self.on_down()
+                except Exception:
+                    logging.exception("notch fallback failed")
+
+    def _notice(self, body):
+        """Opens the bubble. Best effort: the row and liveness don't depend on it."""
+        try:
+            self._http.post(self.notify_url, data="{}", timeout=NOTCH_TIMEOUT_S,
+                            params={"title": "DialFlow", "body": body})
+        except Exception:
+            pass
+
+    def _run(self):
+        while True:
+            try:
+                event, detail = self._q.get(
+                    timeout=NOTCH_NOTICE_EVERY_S if self._held_notice
+                    else NOTCH_PROBE_S)
+            except queue.Empty:
+                if self._held_notice:
+                    self._notice(self._held_notice)
+                    continue
+                if not self._clear_at or time.time() < self._clear_at:
+                    # any answer counts: GET /agent is a 400, and leaves no row
+                    self._mark(self._ask("GET") is not None)
+                    continue
+                event, detail = "end", ""
+            self._clear_at = (time.time() + NOTCH_ERROR_HOLD_S
+                              if event == "error" else 0)
+            r = self._ask("POST", data="{}", params={
+                "source": "custom", "name": "DialFlow", "session": "dialflow",
+                "event": event, "detail": detail or None})
+            self._mark(r is not None and r.ok)
+            # Only Listening is held open: its length is up to the speaker.
+            self._held_notice = detail if event == "working" else ""
+            if detail and self.alive():
+                self._notice(detail)
 
 
 class Settings(dict):
@@ -2659,6 +2772,8 @@ class DialFlow:
     def __init__(self):
         self.settings = Settings()
         self.engine = None
+        self.notch = None
+        self._last_state = ("idle", "")
         self.main_win = None
         self.pill_win = None
         self.tray = None
@@ -3173,6 +3288,8 @@ class DialFlow:
             logging.exception("keeping cancelled take failed")
 
     def _boot_engine(self, key):
+        if self.settings.get("notch_mode", True):
+            self.notch = Notch(on_down=self._notch_down)
         self.engine = Engine(key, self.settings, self._on_state,
                              self._on_transcript, self._on_language,
                              self._keep_cancelled_take, self._last_text,
@@ -3767,9 +3884,21 @@ class DialFlow:
         if not self._busy():
             self._show_pill_idle()
 
+    def _notch_live(self):
+        return self.notch is not None and self.notch.alive()
+
+    def _notch_down(self):
+        """The island stopped answering. A take in flight goes back to the
+        bar; an idle tab comes back on its own through _pill_follower."""
+        state, detail = self._last_state
+        if state == "recording" and not getattr(self, "_pill_visible", False):
+            self._on_state(state, detail)
+
     def _pill_hidden_by_policy(self):
-        """Idle tab should be off screen: snoozed, or a full-screen app /
-        presentation owns the display."""
+        """Idle tab should be off screen: the island is showing state instead,
+        snoozed, or a full-screen app / presentation owns the display."""
+        if self._notch_live():
+            return True
         if time.time() < getattr(self, "_snooze_until", 0):
             return True
         return bool(getattr(self, "_fullscreen_busy", False))
@@ -3851,7 +3980,8 @@ class DialFlow:
                 self.pill_win.hide()
                 logging.info("floating bar stepped aside (%s)",
                              "full-screen app" if getattr(
-                                 self, "_fullscreen_busy", False) else "snoozed")
+                                 self, "_fullscreen_busy", False)
+                             else "snoozed or island")
             else:
                 if time.time() >= getattr(self, "_snooze_until", 0):
                     self._snooze_until = 0
@@ -4068,10 +4198,21 @@ class DialFlow:
             logging.exception("idle pill show failed")
 
     def _on_state(self, state, detail):
+        self._last_state = (state, detail)
+        if self.notch is not None:
+            self.notch.send(state, detail)
         started = self.engine.started_at if state == "recording" else 0
         self._js(self.main_win,
                  f"app.setState({json.dumps(state)}, {json.dumps(detail)}, "
                  f"{started or 0})")
+        # The island has it, so leave the bar alone entirely. Gating only
+        # show() is not enough: pywebview's move() and resize() both pass
+        # SWP_SHOWWINDOW, so _move_pill and _animate_pill reveal a hidden bar.
+        # A bar already up (the island came back mid-take) finishes normally.
+        if self._notch_live() and not getattr(self, "_pill_visible", False):
+            # _busy() reads this; Esc must still cancel during transcription
+            self._pill_processing = state in ("transcribing", "cleaning")
+            return
         if self.pill_win is not None:
             try:
                 if state == "recording":
@@ -4217,7 +4358,8 @@ class DialFlow:
                 lv = round(self.engine.level, 4)
                 clip = "true" if self.engine.clipping else "false"
                 self._js(self.main_win, f"app.setLevel({lv})")
-                self._js(self.pill_win, f"app.level({lv}, {clip})")
+                if getattr(self, "_pill_visible", False):
+                    self._js(self.pill_win, f"app.level({lv}, {clip})")
                 time.sleep(0.04)
             else:
                 time.sleep(0.15)
