@@ -1865,6 +1865,10 @@ html[data-theme=dark] #page-notebook{
             <select id="sel-notekey"></select>
           </div>
           <div class="set-row">
+            <div><div class="sl">Prompt engineer key</div><div class="ss">say what you want an AI to do — it shapes the prompt, asks what's missing, and pastes it where you were when you approve</div></div>
+            <select id="sel-promptkey"></select>
+          </div>
+          <div class="set-row">
             <div><div class="sl">Raw take</div><div class="ss">hold <b>Shift</b> when you start recording for one take with Flow off — exactly as spoken</div></div>
             <span style="font-size:11.5px;color:var(--muted)">always on</span>
           </div>
@@ -1981,6 +1985,7 @@ const LANG_KEYS = ['f10','f11','f12'];
 const CMD_KEYS = ['f3','f6','f8'];
 const REFINE_KEYS = ['f4','f5','f6'];
 const NOTE_KEYS = ['f7','f11','f12'];
+const PROMPT_KEYS = ['f2','f3','f11','f12','pause'];
 const AR_RE = /[؀-ۿ]/;
 /* badge glyphs — inline SVG so they never fall back to an emoji font */
 const BADGE_ICON = {
@@ -2777,6 +2782,7 @@ function boot(init){
   fillSelect('sel-cmdkey', CMD_KEYS, S.command_key || 'f8', v => { setSetting('command_key', v); renderHints(); });
   fillSelect('sel-refinekey', REFINE_KEYS, S.refine_key || 'f4', v => { setSetting('refine_key', v); renderHints(); });
   fillSelect('sel-notekey', NOTE_KEYS, S.note_key || 'f7', v => { setSetting('note_key', v); renderHints(); });
+  fillSelect('sel-promptkey', PROMPT_KEYS, S.prompt_key || 'f2', v => { setSetting('prompt_key', v); renderHints(); });
   fillSelect('sel-langkey', LANG_KEYS, S.lang_key, v => { setSetting('lang_key', v); renderHints(); });
   fillSelect('sel-mic', init.devices, S.mic_device || 'System default',
              v => setSetting('mic_device', v === 'System default' ? '' : v));

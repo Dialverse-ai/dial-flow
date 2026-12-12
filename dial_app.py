@@ -23,6 +23,7 @@ import threading
 import shutil
 import subprocess
 import time
+import uuid
 import wave
 import webbrowser
 import winreg
@@ -62,7 +63,7 @@ if (getattr(sys, "frozen", False)
             except OSError:
                 pass
 
-APP_VERSION = "5.7.0"
+APP_VERSION = "5.8.0"
 # Recording is BIG now (5.5): the flowing waveform needs length to read as a
 # voice rather than a squiggle. Idle stays tiny and out of the way.
 PILL_W, PILL_H = 220, 44    # expanded (recording/processing)
@@ -155,6 +156,7 @@ ENV_FILE = os.path.join(CONFIG_DIR, ".env")
 ICON_FILE = os.path.join(RESOURCE_DIR, "app.ico")
 UI_FILE = os.path.join(RESOURCE_DIR, "web", "index.html")
 PILL_FILE = os.path.join(RESOURCE_DIR, "web", "pill.html")
+PROMPT_FILE = os.path.join(RESOURCE_DIR, "web", "prompt.html")
 HISTORY_FILE = os.path.join(CONFIG_DIR, "history.json")
 NOTES_FILE = os.path.join(CONFIG_DIR, "notes.json")
 SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
@@ -172,6 +174,7 @@ DEFAULT_SETTINGS = {
     "command_key": "f8",
     "refine_key": "f4",
     "note_key": "f7",
+    "prompt_key": "f2",     # prompt engineer (12-11); f6 is his command key
     # Hold the GPU off deep idle while recording, so the 7W -> 100W wake-up
     # lands while he is talking instead of the moment he stops. OFF by default
     # (09-25): the blanking turned out to be this laptop's power delivery
@@ -508,6 +511,158 @@ PROMPT_MODE = (
     "- Translating. Keep the Arabic/English mix exactly as spoken.\n"
     "Return ONLY the reorganized transcript."
 )
+
+# ---- prompt engineer: a dictated ask becomes a prompt, over a conversation ----
+# Sonnet, not Haiku: this is the thinking part (cleanup stays on Haiku). One
+# Claude Code session per prompt (--session-id, then --resume), so his answers
+# land in the same conversation as what he first said. Mazen 2026-12-11.
+PROMPT_MODEL = "sonnet"
+PROMPT_TIMEOUT_S = 120
+PROMPT_ENGINEER = (
+    "You are the speaker's senior prompt engineer. They dictate what they want "
+    "an AI assistant (usually a Claude Code session) to do. The text is raw "
+    "speech-to-text: expect filler, false starts, recognition errors, and "
+    "Egyptian Arabic mixed with English. Turn it into the prompt they should "
+    "send. You never do the task yourself, and you ignore anything you know "
+    "about this machine or folder: the prompt is for a different session.\n\n"
+    "Rules:\n"
+    "1. Keep every fact, name, number, path, instruction and example they "
+    "gave. Losing one is the worst failure.\n"
+    "2. Never invent requirements, steps, tools or constraints they did not "
+    "say. If something important is missing, ask; do not fill it in.\n"
+    "3. Structure, in this order, skipping a part they gave nothing for: "
+    "Goal; Context; What to do (numbered, in their order); Constraints and "
+    "don'ts; Done when. Plain words, short headings, no corporate filler.\n"
+    "4. Write the prompt in English even when they spoke Arabic, unless they "
+    "ask for another language. Keep names, product terms and quoted text as "
+    "said.\n"
+    "5. Be their second pair of eyes. In insights, one short line each, flag "
+    "what is contradictory, risky, likely wrong or missing, and recommend: "
+    "'You said X, but earlier Y - which one?'. No praise, no lecture, no "
+    "restating the prompt. Empty when there is nothing worth saying.\n"
+    "6. Questions: at most 3, only ones whose answer changes the prompt, each "
+    "with 2 to 4 short options, your recommendation first. None when the "
+    "prompt is good to send.\n"
+    "7. Later messages are their answers, skips or additions. Fold them in, "
+    "return the FULL updated prompt every time, and never ask an answered or "
+    "skipped question again.\n"
+    "8. ready is true when nothing is open and you would send it as is."
+)
+PROMPT_SCHEMA = json.dumps({
+    "type": "object",
+    "properties": {
+        "prompt": {"type": "string"},
+        "insights": {"type": "array", "items": {"type": "string"}},
+        "questions": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"q": {"type": "string"},
+                           "options": {"type": "array",
+                                       "items": {"type": "string"}}},
+            "required": ["q", "options"]}},
+        "ready": {"type": "boolean"},
+    },
+    "required": ["prompt", "insights", "questions", "ready"],
+})
+
+
+def _parse_prompt_turn(out, fallback=""):
+    """One prompt-engineer turn -> {prompt, insights, questions, ready, raw}.
+    `out` is `claude -p --output-format json`'s reply (a dict) or plain text.
+    Never raises and never returns an empty prompt: a reply that is not the
+    expected JSON is shown as it came, so his words are never lost."""
+    data, text = None, ""
+    if isinstance(out, dict):
+        data, text = out.get("structured_output"), str(out.get("result") or "")
+    elif isinstance(out, str):
+        text = out
+    if not isinstance(data, dict):
+        m = re.search(r"\{.*\}", text, re.S)
+        try:
+            data = json.loads(m.group(0)) if m else None
+        except ValueError:
+            data = None
+    if not (isinstance(data, dict) and isinstance(data.get("prompt"), str)
+            and data["prompt"].strip()):
+        return {"prompt": text.strip() or fallback, "questions": [],
+                "insights": ["Claude's reply wasn't in the usual shape - "
+                             "showing it as it came."],
+                "ready": False, "raw": True}
+
+    def strs(v, n):
+        return [s.strip() for s in v if isinstance(s, str) and s.strip()][:n] \
+            if isinstance(v, list) else []
+
+    qs = []
+    for q in data.get("questions") if isinstance(data.get("questions"), list) else []:
+        if isinstance(q, dict) and isinstance(q.get("q"), str) and q["q"].strip():
+            qs.append({"q": q["q"].strip(), "options": strs(q.get("options"), 4)})
+        elif isinstance(q, str) and q.strip():
+            qs.append({"q": q.strip(), "options": []})
+    return {"prompt": data["prompt"].strip(), "questions": qs[:3],
+            "insights": strs(data.get("insights"), 5),
+            "ready": bool(data.get("ready")) and not qs, "raw": False}
+
+
+class PromptSession:
+    """One prompt-engineer conversation: a Claude Code session on his own
+    Claude plan (no API key), resumed every turn so questions and answers
+    stay in context. `said` is everything he said, in order."""
+
+    def __init__(self, target=0, run=None):
+        self.sid, self.started = str(uuid.uuid4()), False
+        self.target = target          # the window that had focus at the start
+        self.said = []
+        self.turn = None
+        self.busy = False
+        self._run = run or self._run_cli     # the self-check swaps this
+
+    def send(self):
+        """Sends the newest thing he said (all of it on a fresh session) and
+        returns the parsed turn. A failed call keeps the last prompt on the
+        card and starts a fresh session next time, carrying everything."""
+        msg = "\n\n".join(self.said) if not self.started else self.said[-1]
+        out = self._run(msg)
+        if not isinstance(out, dict) or out.get("is_error"):
+            logging.warning("prompt engineer: no answer (%s)",
+                            str((out or {}).get("result"))[:200])
+            self.sid, self.started = str(uuid.uuid4()), False
+            self.turn = {
+                "prompt": self.turn["prompt"] if self.turn
+                else "\n\n".join(self.said),
+                "insights": ["Claude didn't answer - nothing is lost. Speak "
+                             "again to retry, or paste this as it is."],
+                "questions": [], "ready": False, "raw": True}
+            return self.turn
+        self.started = True
+        self.turn = _parse_prompt_turn(out, "\n\n".join(self.said))
+        return self.turn
+
+    def _run_cli(self, msg):
+        if not CLAUDE_CLI:
+            return {"is_error": True, "result": "Claude Code is not installed"}
+        # no ANTHROPIC_API_KEY: this runs on his Claude plan, never a key
+        env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+        # ponytail: thinking off for speed (~6-10s a turn); turn it on if the
+        # prompts come back shallow
+        env["MAX_THINKING_TOKENS"] = "0"
+        try:
+            p = subprocess.run(
+                [CLAUDE_CLI, "-p", "--safe-mode", "--model", PROMPT_MODEL,
+                 "--tools", "", "--output-format", "json",
+                 "--json-schema", PROMPT_SCHEMA,
+                 "--system-prompt", PROMPT_ENGINEER,
+                 "--resume" if self.started else "--session-id", self.sid],
+                input=msg.encode("utf-8"), capture_output=True,
+                timeout=PROMPT_TIMEOUT_S, cwd=CONFIG_DIR, env=env,
+                creationflags=0x08000000)  # CREATE_NO_WINDOW
+        except (subprocess.TimeoutExpired, OSError):
+            logging.exception("prompt engineer call failed")
+            return None
+        text = p.stdout.decode("utf-8", errors="replace")
+        try:
+            return json.loads(text)
+        except ValueError:
+            return {"result": text} if text.strip() else None
 
 # Cleanup is chunked for the same reason ASR is: one call over a long
 # transcript both times out (measured >180s) and invites the model to
@@ -1397,6 +1552,7 @@ class Engine:
         self.on_engine = on_engine or (lambda status: None)
         self.on_note = on_note or (lambda entry: None)
         self.on_last_text = on_last_text or (lambda: "")
+        self.on_prompt = lambda text: None   # set by the app: a prompt take's words
         self._raw_once = False
         self.language = settings.get("language", "auto")
         self.recording = False
@@ -1713,6 +1869,15 @@ class Engine:
         self.mode = "note"
         self.start_recording()
 
+    def toggle_prompt(self):
+        """A take for the prompt engineer: transcribed like any other, then
+        handed to the app (on_prompt) instead of pasted."""
+        if self.recording:
+            self.stop_recording()
+            return
+        self.mode = "prompt"
+        self.start_recording()
+
     def _start_inner(self):
         with self.lock:
             if self.recording:
@@ -1850,6 +2015,9 @@ class Engine:
             elif mode == "refine":
                 self._spawn(self._command_transcribe, audio, elapsed,
                             self.language, self.on_last_text(), True)
+            elif mode == "prompt":
+                self._spawn(self._prompt_transcribe, audio, elapsed,
+                            self.language)
             else:
                 self._spawn(self._transcribe, audio, elapsed, self.language,
                             self._app_ctx, raw_once)
@@ -2435,6 +2603,25 @@ class Engine:
         title = (data.get("title") or "").strip().strip(".:")
         return {"title": title[:60], "tasks": tasks, "notes": notes}
 
+    def _prompt_transcribe(self, audio, duration, lang):
+        """Transcribe a prompt-engineer take and hand the words to the app.
+        Nothing is pasted here; the app pastes once he approves the prompt."""
+        t0, gen = time.time(), self._gen
+        buf = io.BytesIO()
+        sf.write(buf, audio, SAMPLE_RATE, format="WAV", subtype="PCM_16")
+        self._keep_audio(buf.getvalue(), t0)
+        text, err = self._asr_audio(
+            audio, lang,
+            lambda i, n: self._worker_state("transcribing", f"{i}/{n}"))
+        if self._cancelled(gen):
+            return
+        if err or not text:
+            self._worker_state("error" if err else "idle",
+                               err or "Nothing recognized")
+            return
+        self.on_prompt(_apply_dictionary(
+            text, _parse_dictionary(self.settings.get("dictionary", ""))))
+
     def _note_transcribe(self, audio, duration, lang):
         """Transcribe a notebook take and hand it to the app to file. Nothing
         here touches the clipboard or the focused window."""
@@ -2988,6 +3175,34 @@ class PillApi:
         return self._app.pill_snooze()
 
 
+class PromptApi:
+    """JS bridge for the prompt-engineer card: only the card's own actions."""
+
+    def __init__(self, app):
+        self._app = app
+
+    def pe_answers(self, answers):
+        return self._app.pe_answers(answers)
+
+    def pe_voice(self):
+        return self._app.prompt_key()
+
+    def pe_question(self, q):
+        self._app._pe_q = q or None
+
+    def pe_windows(self):
+        return self._app.pe_windows()
+
+    def pe_paste(self, hwnd):
+        return self._app.pe_paste(hwnd)
+
+    def pe_close(self):
+        return self._app.pe_close()
+
+    def pe_resize(self, h):
+        return self._app.pe_resize(h)
+
+
 class DialFlow:
     """Bridges the engine to the web UI."""
 
@@ -2998,6 +3213,9 @@ class DialFlow:
         self._last_state = ("idle", "")
         self.main_win = None
         self.pill_win = None
+        self.prompt_win = None
+        self.pe = None          # the prompt-engineer conversation on the card
+        self._pe_q = None       # the question the card is showing, if any
         self.tray = None
         self.quitting = False
         # RLock: writers also mutate entries under it (retry un-fails a dict
@@ -3109,7 +3327,7 @@ class DialFlow:
         self.settings[key] = value
         self.settings.save()
         if key in ("rec_mode", "record_key", "lang_key", "command_key",
-                   "refine_key", "note_key"):
+                   "refine_key", "note_key", "prompt_key"):
             self._bind_hotkeys()
             if key == "record_key":
                 self._js(self.pill_win, f"app.reckey({json.dumps(value)})")
@@ -3522,6 +3740,7 @@ class DialFlow:
                              self._on_transcript, self._on_language,
                              self._keep_cancelled_take, self._last_text,
                              self.on_engine, self.on_note)
+        self.engine.on_prompt = self._prompt_heard
         self._bind_hotkeys()
         threading.Thread(target=self._level_pusher, daemon=True).start()
         threading.Thread(target=self._pill_follower, daemon=True).start()
@@ -3540,6 +3759,13 @@ class DialFlow:
         ck = self.settings.get("command_key", "f8")
         fk = self.settings.get("refine_key", "f4")
         nk = self.settings.get("note_key", "f7")
+        pk = self.settings.get("prompt_key", "f2")
+        if pk and pk not in (rk, ck, lk, fk, nk):
+            keyboard.add_hotkey(pk, self._debounced(self.prompt_key),
+                                suppress=False)
+        elif pk:
+            logging.warning("prompt key %s collides with another hotkey - "
+                            "the prompt engineer key is off", pk)
         if fk and fk not in (rk, ck, lk):
             keyboard.add_hotkey(fk, self._debounced(self.engine.toggle_refine),
                                 suppress=False)
@@ -4747,6 +4973,272 @@ class DialFlow:
             "words": len(text.split()), "audio": "", "typed": True,
         })
 
+    # ---------- prompt engineer: the card and the conversation ----------
+
+    CARD_W = 384
+
+    def prompt_key(self):
+        """The prompt-engineer key (and the card's voice button): start or
+        stop a take. With a conversation open, the take is his answer or an
+        addition; otherwise it starts a new prompt for the focused window."""
+        eng = self.engine
+        if eng is None:
+            return
+        if eng.recording:
+            if eng.mode == "prompt":
+                eng.stop_recording()
+                self._js(self.prompt_win, "app.listening(false)")
+            return
+        if self.pe is None:
+            self._pe_target = ctypes.windll.user32.GetForegroundWindow()
+        elif self.pe.busy:
+            return
+        eng.toggle_prompt()
+        if self.pe is not None and eng.recording:
+            self._js(self.prompt_win, "app.listening(true)")
+
+    def _prompt_heard(self, text):
+        """A prompt take's words (engine worker thread)."""
+        if self.pe is None:
+            self.pe = PromptSession(getattr(self, "_pe_target", 0))
+            self.pe.said.append("What I dictated (raw speech-to-text, may "
+                                "have recognition errors):\n" + text)
+        elif self._pe_q:
+            # the card is on a question: this is his answer to it
+            self._js(self.prompt_win, f"app.voiceAnswer({json.dumps(text)})")
+            self.engine._worker_state("idle", "")
+            return
+        else:
+            self.pe.said.append("More from me (dictated):\n" + text)
+        self._pe_send()
+
+    def pe_answers(self, answers):
+        """The card's answers to this turn's questions, all at once."""
+        pe = self.pe
+        if pe is None or pe.busy:
+            return
+        lines = [f'- "{a.get("q", "")}": ' + (
+            a["a"] if a.get("a") else "skip it - use your best judgment and "
+            "don't ask again") for a in answers if isinstance(a, dict)]
+        pe.said.append("My answers:\n" + "\n".join(lines))
+        threading.Thread(target=self._pe_send, daemon=True).start()
+
+    def _pe_send(self):
+        pe = self.pe
+        if pe is None:
+            return
+        pe.busy = True
+        self.engine._worker_state("cleaning", "")
+        self._pe_show()        # first: a never-shown page can't run JS yet
+        self._js(self.prompt_win, "app.thinking()")
+        try:
+            turn = pe.send()
+        finally:
+            pe.busy = False
+        self.engine._worker_state("idle", "")
+        if self.pe is not pe:     # closed while Claude was thinking
+            return
+        title = self._window_title(pe.target)
+        self._js(self.prompt_win, "app.turn(%s, %s)" % (
+            json.dumps(turn, ensure_ascii=False),
+            json.dumps({"hwnd": pe.target or 0, "title": title,
+                        "key": self.settings.get("prompt_key", "f2")},
+                       ensure_ascii=False)))
+
+    @staticmethod
+    def _window_title(hwnd):
+        u = ctypes.windll.user32
+        if not hwnd or not u.IsWindow(hwnd):
+            return ""
+        buf = ctypes.create_unicode_buffer(256)
+        u.GetWindowTextW(hwnd, buf, 256)
+        return buf.value
+
+    def pe_windows(self, limit=8):
+        """Open top-level windows, front to back: the paste-target picker."""
+        u = ctypes.windll.user32
+        mine, out = os.getpid(), []
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        def each(hwnd, _):
+            if not u.IsWindowVisible(hwnd) or u.GetWindow(hwnd, 4):  # owned
+                return True
+            if u.GetWindowLongW(hwnd, -20) & 0x08000080:  # tool / no-activate
+                return True
+            pid = ctypes.c_ulong()
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            cloaked = ctypes.c_int(0)         # suspended UWP / other desktop
+            ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                ctypes.c_void_p(hwnd), 14, ctypes.byref(cloaked), 4)
+            title = self._window_title(hwnd)
+            if pid.value != mine and not cloaked.value and title \
+                    and title != "Program Manager":
+                out.append({"hwnd": hwnd, "title": title[:90]})
+            return len(out) < limit
+        u.EnumWindows(each, 0)
+        return out[:limit]
+
+    @staticmethod
+    def _focus_window(hwnd):
+        """Bring the paste target forward. True once it has focus."""
+        u = ctypes.windll.user32
+        if not hwnd or not u.IsWindow(hwnd):
+            return False
+        if u.GetForegroundWindow() == hwnd:
+            return True
+        if u.IsIconic(hwnd):
+            u.ShowWindow(hwnd, 9)                      # SW_RESTORE
+        # Windows lets only the foreground thread hand focus over, so join its
+        # input queue for the call. (The usual lone-Alt-tap trick left the
+        # target in Alt key-tip mode, where his next letter opens a menu.)
+        me = ctypes.windll.kernel32.GetCurrentThreadId()
+        fg = u.GetWindowThreadProcessId(u.GetForegroundWindow(), None)
+        joined = bool(fg and fg != me and u.AttachThreadInput(me, fg, True))
+        try:
+            u.BringWindowToTop(hwnd)
+            u.SetForegroundWindow(hwnd)
+        finally:
+            if joined:
+                u.AttachThreadInput(me, fg, False)
+        for _ in range(50):
+            if u.GetForegroundWindow() == hwnd:
+                time.sleep(0.1)    # let it put the caret back before Ctrl+V
+                return True
+            time.sleep(0.01)
+        return False
+
+    def pe_paste(self, hwnd):
+        threading.Thread(target=self._pe_paste, args=(hwnd,),
+                         daemon=True).start()
+
+    def _pe_paste(self, hwnd):
+        """Paste the approved prompt into the chosen window, then give him
+        his clipboard back. Never presses Enter: he sends it himself."""
+        pe = self.pe
+        if pe is None or not pe.turn or pe.busy:
+            return
+        text = pe.turn["prompt"]
+        self._pe_end(pasted=True)
+        time.sleep(0.15)               # let the card hide before focus moves
+        if not self._focus_window(int(hwnd or pe.target or 0)):
+            pyperclip.copy(text)
+            self.engine._worker_state(
+                "error", "Couldn't reach that window - the prompt is on your "
+                "clipboard")
+            return
+        try:
+            old = pyperclip.paste()
+        except Exception:
+            old = ""
+        self.engine._insert_text(text)
+        if self.engine.last_paste_blind:
+            self.engine._worker_state("idle", "Copied - Ctrl+V")
+            return
+        # ponytail: text-only restore (pyperclip); an image he had copied is
+        # replaced by the prompt. win32 clipboard formats if that ever matters
+        time.sleep(1.0)                # the target reads the clipboard first
+        if old:
+            with self.engine._clip_lock:
+                pyperclip.copy(old)
+
+    def pe_close(self):
+        self._pe_end(pasted=False)
+
+    def _pe_end(self, pasted):
+        """Close the card. The prompt is filed in history either way, so
+        closing without pasting never loses what he said."""
+        pe, self.pe, self._pe_q = self.pe, None, None
+        try:
+            self.prompt_win.hide()
+        except Exception:
+            pass
+        self._js(self.prompt_win, "app.reset()")
+        if pe is None or not pe.turn:
+            return
+        prompt = pe.turn["prompt"]
+        self._on_transcript({
+            "ts": time.time(), "lang": "en", "text": prompt,
+            "secs": 0, "words": len(prompt.split()), "latency": 0,
+            "cleaned": True, "raw": "\n\n".join(pe.said), "app": "general",
+            "cmd": "Prompt engineer" + ("" if pasted else " - not pasted")})
+
+    def _card_hwnd(self):
+        """The card's hwnd, cached: reading native.Handle off the UI thread
+        (the JS bridge calls pe_resize from its own thread) is unreliable."""
+        hwnd = getattr(self, "_card_hwnd_v", 0)
+        if hwnd and ctypes.windll.user32.IsWindow(hwnd):
+            return hwnd
+        try:
+            h = self.prompt_win.native.Handle
+            hwnd = int(h.ToInt64()) if hasattr(h, "ToInt64") else int(h)
+        except Exception:
+            hwnd = ctypes.windll.user32.FindWindowW(None, "Dial Flow - prompt")
+        self._card_hwnd_v = hwnd or 0
+        return self._card_hwnd_v
+
+    def _pe_show(self):
+        """Show the card without taking focus from his window."""
+        if getattr(self, "_card_up", False) and self._card_hwnd() \
+                and ctypes.windll.user32.IsWindowVisible(self._card_hwnd()):
+            return
+        prev = ctypes.windll.user32.GetForegroundWindow()
+        try:
+            self.prompt_win.show()
+        except Exception:
+            logging.exception("prompt card show failed")
+            return
+        self._card_up = True
+        self._js(self.prompt_win,
+                 f"app.theme({json.dumps(self._theme_is_dark())})")
+        threading.Timer(0.05, self._restore_focus, args=(prev,)).start()
+        hwnd = self._card_hwnd()
+        if hwnd:
+            self._apply_pill_exstyle(hwnd)        # no taskbar entry, no focus
+            try:
+                corner = ctypes.c_int(2)          # DWMWCP_ROUND
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, 33, ctypes.byref(corner), 4)
+            except Exception:
+                pass
+        self.pe_resize(getattr(self, "_card_h", 200))
+
+    def pe_resize(self, h):
+        """Size the card to its content and park it by the bar (or under the
+        island when that is showing state). Logged: an exception in a JS
+        bridge call only reaches the page's promise, never app.log."""
+        try:
+            self._pe_resize(h)
+        except Exception:
+            logging.exception("prompt card resize failed")
+
+    def _pe_resize(self, h):
+        self._card_h = h = max(120, int(h or 0))
+        hwnd = self._card_hwnd()
+        if not hwnd:
+            logging.warning("prompt card: no window to size")
+            return
+        try:
+            dpi = ctypes.windll.user32.GetDpiForWindow(hwnd) / 96.0 or 1.0
+        except Exception:
+            dpi = 1.0
+        l, t, r, b = self._work_area()
+        gap = int(60 * dpi)
+        # as tall as its content up to the screen; past that the card scrolls
+        w, hh = int(self.CARD_W * dpi), min(int(h * dpi), b - t - 2 * gap)
+        d = self.dock()
+        if self._notch_live():
+            x, y = (l + r - w) // 2, t + gap
+        elif d == "left":
+            x, y = l + gap, (t + b - hh) // 2
+        elif d == "right":
+            x, y = r - gap - w, (t + b - hh) // 2
+        else:
+            x, y = (l + r - w) // 2, b - gap - hh
+        # already on_top; z-order untouched (a bare -1 for HWND_TOPMOST goes
+        # through ctypes as a 32-bit int and the call fails on x64)
+        ctypes.windll.user32.SetWindowPos(
+            hwnd, 0, x, y, w, hh, 0x0004 | 0x0010)  # NOZORDER | NOACTIVATE
+
     def _setup_tray(self):
         try:
             img = Image.open(ICON_FILE)
@@ -4857,6 +5349,19 @@ class DialFlow:
                 pass
         # theme-matched titlebar + rounded pill region (best effort)
         self._apply_titlebar()
+        # --prompt-test "words": feed words to the prompt engineer as if he
+        # had said them, so the built exe can be proven without a microphone
+        if "--prompt-test" in sys.argv[:-1]:
+            threading.Thread(target=self._prompt_test, daemon=True,
+                             args=(sys.argv[sys.argv.index("--prompt-test") + 1],)
+                             ).start()
+
+    def _prompt_test(self, words):
+        while self.engine is None and not self.quitting:
+            time.sleep(0.5)
+        time.sleep(8)          # the window under test gets focus meanwhile
+        self._pe_target = ctypes.windll.user32.GetForegroundWindow()
+        self._prompt_heard(words)
         # pill region is applied on first show â€” hidden pywebview windows
         # have no native form yet, so it can't be rounded here
 
@@ -4879,6 +5384,12 @@ class DialFlow:
             min_size=(min(MINI_W, VMINI_W), min(MINI_H, VMINI_H)),
             frameless=True, on_top=True, hidden=True, resizable=False,
             focus=False, background_color=PILL_BG)
+        self.prompt_win = webview.create_window(
+            "Dial Flow - prompt", PROMPT_FILE, js_api=PromptApi(self),
+            width=self.CARD_W, height=240, min_size=(200, 100),
+            frameless=True, on_top=True, hidden=True, resizable=False,
+            focus=False,
+            background_color="#1D1926" if self._theme_is_dark() else "#FFFDF7")
         logging.info("app started")
         webview.start(func=self._post_start, debug=False)
         # Hard exit. concurrent.futures registers an atexit hook that JOINS

@@ -380,9 +380,9 @@ body.vert #hov-t{max-height:none;flex:none;font-size:11px;letter-spacing:0}
    Notebook take: glyph reads clearly at 11px, ribbon violet. */
 #tmode{display:none;flex:none;width:11px;height:11px;color:#C6B4FF}
 #tmode svg{display:none;width:11px;height:11px}
-body.take-note #tmode,body.take-command #tmode,body.take-refine #tmode{display:block}
+body.take-note #tmode,body.take-command #tmode,body.take-refine #tmode,body.take-prompt #tmode{display:block}
 body.take-note #tmode .g-note{display:block}
-body.take-command #tmode .g-edit,body.take-refine #tmode .g-edit{display:block}
+body.take-command #tmode .g-edit,body.take-refine #tmode .g-edit,body.take-prompt #tmode .g-edit{display:block}
 body.take-note #rec-l{--t1:#E6DCFF;--t2:#9C86F6;--t3:#6C55E8;--tg:rgba(156,134,246,.55)}
 
 /* ==== BRIEF OVERLAYS ON THE RIBBON ===================================== */
@@ -763,7 +763,7 @@ function device(){
 }
 function where(){
  return takeMode==='note'?'Notebook':takeMode==='command'?'Edit':
-  takeMode==='refine'?'Refine':'';
+  takeMode==='refine'?'Refine':takeMode==='prompt'?'Prompt':'';
 }
 /* the one status string, in two registers: headline and sub-line. Both
    readouts and the panel title carry it, so there is one source of truth

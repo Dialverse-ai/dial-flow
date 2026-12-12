@@ -47,6 +47,7 @@ We wrapped it in a desktop experience we love, and it costs the team **nothing t
 | **Command mode** | Select any text, press <kbd>F8</kbd>, and say the edit — *"make this formal"*, *"ترجمه للعربي"*, *"shorten it"*. It rewrites in place. |
 | **Tone presets** | Auto, ✦ Prompt, Professional or Casual — one click on the dictation page. Prompt mode reorganizes a rambling dictation into a clean brief for an AI, in your own words. |
 | **Refine** | <kbd>F4</kbd> and speak a change to the last thing you dictated — *"make it shorter"*, *"drop point three"*. No selecting required. |
+| **Prompt engineer** | <kbd>F2</kbd> and say what you want an AI to do. Claude (Sonnet, on your own Claude plan through Claude Code) shapes it into a prompt, flags what looks wrong or contradictory, and asks what's missing in a small card: click an option or answer by voice. *Looks good, paste it* drops it into the window you started in (or one you pick) and gives your clipboard back. It never presses Enter. |
 | **Raw take** | Hold <kbd>Shift</kbd> as you start recording for one take with Flow off — exactly as spoken. |
 | **Prompt framings** | Put `{}` in a snippet and it becomes a reusable template: say *"review framing &lt;what you want&gt;"* and your words drop into the slot. |
 | **Auto language** | Speak Arabic, English or both — detected per segment, so a mid-sentence switch stays in the right script. <kbd>F10</kbd> pins English if auto-detect ever guesses wrong on a short take. |

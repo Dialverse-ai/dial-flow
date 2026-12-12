@@ -1,0 +1,172 @@
+<!DOCTYPE html><html data-theme="light"><head><meta charset="utf-8">
+<title>Dial Flow - prompt</title>
+<style>
+/* The prompt-engineer card. Same parchment / plum tokens as index.html. */
+:root,:root[data-theme=light]{
+  --bg:#FFFDF7;--tint:#F5EFE2;--field:#F9F4EA;--border:#E5DAC4;--divider:#EFE8D7;
+  --text:#231E17;--text2:#665D4C;--muted:#756B57;
+  --accent:#6C55E8;--accent-hover:#5A45D0;--accent-text:#5240C9;
+  --accent-tint:#EEEAFB;--accent-tint-b:#DDD4F7;
+  --rec:#D0453E;--rec-tint:#FAE9E6;--rec-text:#B23730;
+  --warn:#B07818;--warn-tint:#F7EED9;--warn-text:#8F6510;
+}
+:root[data-theme=dark]{
+  --bg:#1D1926;--tint:#241F31;--field:#241F31;--border:#2E2840;--divider:#272236;
+  --text:#F3EFE7;--text2:#B0AAB9;--muted:#8D8799;
+  --accent:#9C86F6;--accent-hover:#AB97F8;--accent-text:#B3A1F8;
+  --accent-tint:#2B2442;--accent-tint-b:#3C3260;
+  --rec:#F26B5E;--rec-tint:#3B2523;--rec-text:#F68F84;
+  --warn:#D89B3A;--warn-tint:#3A2F1B;--warn-text:#E5B36A;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{background:var(--bg);color:var(--text);overflow:hidden}
+/* past the 600px cap the card scrolls instead of cutting off the button */
+body{max-height:100vh;overflow-y:auto}
+body{font:13px/1.45 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;
+  padding:12px 14px 14px;border:1px solid var(--border);-webkit-user-select:none;user-select:none}
+button{font:inherit;color:inherit;border:0;background:none;cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+.head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.title{font-family:Georgia,'Iowan Old Style',serif;font-size:15px;letter-spacing:-.01em}
+.state{font-size:11.5px;color:var(--muted);flex:1}
+.x{width:24px;height:24px;border-radius:6px;display:grid;place-items:center;color:var(--muted)}
+.x:hover{background:var(--tint);color:var(--text)}
+.bar{height:2px;border-radius:2px;background:var(--divider);overflow:hidden;margin:-2px 0 8px;display:none}
+.bar i{display:block;height:100%;width:38%;background:var(--accent);animation:scan 1.3s cubic-bezier(.4,0,.2,1) infinite}
+body.busy .bar{display:block}
+@keyframes scan{from{transform:translateX(-100%)}to{transform:translateX(265%)}}
+.ins{list-style:none;margin-bottom:8px}
+.ins li{position:relative;padding:5px 8px 5px 22px;margin-bottom:4px;border-radius:7px;
+  background:var(--warn-tint);color:var(--warn-text);font-size:12.5px}
+.ins li:before{content:"";position:absolute;left:9px;top:11px;width:6px;height:6px;border-radius:50%;background:var(--warn)}
+.q{background:var(--accent-tint);border:1px solid var(--accent-tint-b);border-radius:10px;padding:9px 10px;margin-bottom:9px}
+.q .n{font-size:11px;color:var(--accent-text);font-weight:600;margin-bottom:2px}
+.q .t{font-weight:600;margin-bottom:7px}
+.opts{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:7px}
+.opt{padding:5px 10px;border-radius:7px;background:var(--bg);border:1px solid var(--accent-tint-b);text-align:left}
+.opt:hover:not(:disabled){border-color:var(--accent);color:var(--accent-text)}
+.qrow{display:flex;gap:6px;align-items:center}
+.voice{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:7px;color:var(--accent-text)}
+.voice:hover:not(:disabled){background:var(--bg)}
+body.listening .voice{background:var(--rec-tint);color:var(--rec-text)}
+body.listening .voice svg{animation:pulse 1s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+.skip{padding:5px 8px;border-radius:7px;color:var(--muted);margin-left:auto}
+.skip:hover:not(:disabled){color:var(--text)}
+.lbl{font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--muted);margin-bottom:4px}
+.prompt{max-height:210px;overflow:auto;white-space:pre-wrap;word-wrap:break-word;background:var(--field);
+  border:1px solid var(--divider);border-radius:9px;padding:8px 10px;font-size:12.5px;line-height:1.5;
+  -webkit-user-select:text;user-select:text;margin-bottom:9px}
+body.asking .prompt{max-height:110px}
+.prompt.empty{color:var(--muted);font-style:italic}
+.to{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text2);margin-bottom:8px;min-width:0}
+.to b{font-weight:600;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+.chg{color:var(--accent-text);flex:none}
+.chg:hover{text-decoration:underline}
+.wins{list-style:none;margin:-3px 0 8px;border:1px solid var(--divider);border-radius:8px;overflow:hidden}
+.wins button{display:block;width:100%;text-align:left;padding:5px 9px;font-size:12px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wins button:hover{background:var(--tint)}
+.wins button.on{color:var(--accent-text);font-weight:600}
+.go{width:100%;padding:8px 12px;border-radius:9px;background:var(--accent);color:#fff;font-weight:600}
+.go:hover:not(:disabled){background:var(--accent-hover)}
+.hint{font-size:11px;color:var(--muted);text-align:center;margin-top:6px}
+kbd{font:600 10.5px/1 'Segoe UI',sans-serif;padding:2px 5px;border-radius:4px;border:1px solid var(--border);background:var(--tint)}
+[hidden]{display:none!important}
+</style></head><body>
+<div class="head">
+  <span class="title">Prompt engineer</span>
+  <span class="state" id="state"></span>
+  <button class="x" id="close" title="Close (the prompt stays in your history)">
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+</div>
+<div class="bar"><i></i></div>
+<ul class="ins" id="ins"></ul>
+<div class="q" id="q" hidden>
+  <div class="n" id="qn"></div>
+  <div class="t" id="qt" dir="auto"></div>
+  <div class="opts" id="opts"></div>
+  <div class="qrow">
+    <button class="voice" id="voice">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+      <span id="voice-t">Answer by voice</span></button>
+    <button class="skip" id="skip">Skip</button>
+    <button class="voice" id="go2" title="Paste the prompt as it is now">Paste it</button>
+  </div>
+</div>
+<div class="lbl">PROMPT</div>
+<div class="prompt empty" id="prompt" dir="auto">Reading what you said...</div>
+<div class="to">Paste into <b id="tgt">the window you started in</b><button class="chg" id="chg">change</button></div>
+<ul class="wins" id="wins" hidden></ul>
+<button class="go" id="go" disabled>Looks good, paste it</button>
+<div class="hint" id="hint"></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const api=()=>window.pywebview.api;
+let T=null,qi=0,answers=[],tgt={hwnd:0,title:'',key:'f2'},busy=true,listening=false;
+const cur=()=>T&&qi<T.questions.length?T.questions[qi]:null;
+window.app={
+  theme(dark){document.documentElement.dataset.theme=dark?'dark':'light'},
+  thinking(){busy=true;listening=false;render()},
+  turn(t,target){T=t;qi=0;answers=[];busy=false;listening=false;
+    if(target){if(!tgt.hwnd||!T)tgt.hwnd=target.hwnd;
+      if(tgt.hwnd===target.hwnd)tgt.title=target.title;tgt.key=target.key}
+    render()},
+  listening(on){listening=on;render()},
+  voiceAnswer(text){listening=false;answer(text)},
+  reset(){T=null;qi=0;answers=[];busy=true;listening=false;tgt={hwnd:0,title:'',key:tgt.key};
+    $('wins').hidden=true;render()},
+};
+function answer(a){
+  const q=cur();if(!q||busy)return;
+  answers.push({q:q.q,a});qi++;
+  if(!cur()){busy=true;api().pe_answers(answers)}
+  render();
+}
+function render(){
+  const q=cur();
+  document.body.classList.toggle('busy',busy);
+  document.body.classList.toggle('listening',listening);
+  document.body.classList.toggle('asking',!!q);
+  $('state').textContent=listening?'Listening...':busy?'Thinking...':
+    T&&T.ready?'Ready to send':q?'One thing to check':'';
+  $('ins').innerHTML='';
+  for(const s of (T&&T.insights)||[]){const li=document.createElement('li');li.dir='auto';li.textContent=s;$('ins').appendChild(li)}
+  $('q').hidden=!q;
+  if(q){
+    $('qn').textContent=T.questions.length>1?`Question ${qi+1} of ${T.questions.length}`:'Question';
+    $('qt').textContent=q.q;
+    $('opts').innerHTML='';
+    for(const o of q.options){const b=document.createElement('button');b.className='opt';b.dir='auto';
+      b.textContent=o;b.disabled=busy||listening;b.onclick=()=>answer(o);$('opts').appendChild(b)}
+    $('voice-t').textContent=listening?'Listening - click to stop':'Answer by voice';
+    $('voice').disabled=busy;$('skip').disabled=$('go2').disabled=busy||listening;
+  }
+  const p=$('prompt');
+  p.classList.toggle('empty',!T);
+  p.textContent=T?T.prompt:'Reading what you said...';
+  $('tgt').textContent=tgt.title||'the window you started in';
+  $('go').disabled=busy||!T||!T.prompt;
+  $('hint').innerHTML=`<kbd>${(tgt.key||'f2').toUpperCase()}</kbd> to say more · nothing is sent until you press Enter there`;
+  api().pe_question(!busy&&q?q.q:null);
+  /* body, not html: html is never shorter than the window, so it could only grow */
+  requestAnimationFrame(()=>api().pe_resize(document.body.scrollHeight+2));
+}
+$('skip').onclick=()=>answer(null);
+$('voice').onclick=()=>api().pe_voice();
+$('close').onclick=()=>api().pe_close();
+$('go').onclick=$('go2').onclick=()=>{if(!busy&&T){busy=true;render();api().pe_paste(tgt.hwnd)}};
+$('chg').onclick=async()=>{
+  const ul=$('wins');
+  if(!ul.hidden){ul.hidden=true;render();return}
+  const ws=await api().pe_windows();
+  ul.innerHTML='';
+  for(const w of ws){const li=document.createElement('li'),b=document.createElement('button');
+    b.textContent=w.title;b.title=w.title;b.className=w.hwnd===tgt.hwnd?'on':'';
+    b.onclick=()=>{tgt.hwnd=w.hwnd;tgt.title=w.title;ul.hidden=true;render()};
+    li.appendChild(b);ul.appendChild(li)}
+  ul.hidden=!ws.length;render();
+};
+window.addEventListener('pywebviewready',render);
+</script></body></html>
