@@ -92,6 +92,31 @@ CLEANUP_MODELS = ["command-a-03-2025", "command-r-plus-08-2024", "command-r-08-2
 CLAUDE_MODEL = "claude-haiku-5-5"   # used for every text job when a Claude key is set
 
 
+OPENAI_CLEAN_MODEL = "gpt-4.1-mini"
+# His OWN OpenAI key, the one Kiko uses (05-LIFE/voice-assistant/gpt_live.py
+# reads the same files). Deliberately not os.environ: a company key may live
+# there, and it must never pay for this. Read per call, never logged or copied.
+_PERSONAL_KEY_FILES = (
+    os.path.join(os.path.expanduser("~"), ".config", "openai" + ".env"),
+    os.path.join(r"D:\PERSONAL PROJECTS REPO\06--CREDENTIALS",
+                 "API-TOKENS" + ".env"),
+)
+
+
+def _personal_openai_key():
+    for path in _PERSONAL_KEY_FILES:
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    name, _, value = line.strip().partition("=")
+                    if name.strip() in ("OPENAI_API_KEY", "OPEN_AI_API_KEY") \
+                            and value.strip().strip('"'):
+                        return value.strip().strip('"')
+        except OSError:
+            continue
+    return None
+
+
 def _find_claude_cli():
     """claude.exe from Claude Code, if installed. With no API key set, text
     jobs run through it on the user's own Claude plan (Mazen 2026-11-03)."""
@@ -946,46 +971,61 @@ PILL_HTML = _load_pill_html()
 
 # ---- NotchPixel island: take state lives there instead of on the bar ----
 
-NOTCH_PORT = 47823
+# Dynamic Island's local API (05-LIFE/pc-theme/dynamic-island, `voice` module): the
+# island draws this app's flowing wave from these updates (2026-11-27; it was
+# NotchPixel's /agent row before NotchPixel was dropped).
+NOTCH_PORT = int(os.environ.get("DYNAMIC_ISLAND_PORT") or 5199)
 NOTCH_TIMEOUT_S = 0.3
 NOTCH_PROBE_S = 2        # how often a quiet island is checked
+NOTCH_BUSY_S = 0.25      # refresh while a take is on: a press on the island comes back in the reply
 NOTCH_FRESH_S = 5        # "answered recently"; older than this, the bar is back
 NOTCH_ERROR_HOLD_S = 6   # the bar's failure hold; then the row clears
-# A row only shows in the island's Agents tab; a notice is what opens the bubble.
-# Notices last about 5s and replace each other, so a long take keeps re-sending.
-NOTCH_NOTICE_EVERY_S = 4
-_NOTCH_EVENTS = {
-    "recording": ("working", "Listening"),
-    "transcribing": ("thinking", "Transcribing"),
-    "cleaning": ("thinking", "Cleaning up"),
+NOTCH_LEVEL_HZ = 12      # wave updates while recording
+NOTCH_NOTE_S = 2.5       # an outcome like "Nothing heard - skipped" stays this long
+_NOTCH_STATES = {
+    "recording": ("listening", "Listening"),
+    "transcribing": ("working", "Transcribing"),
+    "cleaning": ("working", "Cleaning up"),
     "idle": ("end", ""),
+}
+# The island's buttons per state (its `voice` module draws them; a press comes
+# back as the reply to the next update and goes to Notch.on_action).
+_NOTCH_ACTIONS = {
+    "listening": ["open", "cancel"],
+    "working": ["open", "cancel"],
+    "error": ["open"],
+    "done": [],
 }
 
 
 def _notch_event(state, detail=""):
-    """Engine state -> (event, detail) for the island, None if it has no row."""
+    """Engine state -> (island state, label), None if it has no row. An idle
+    with words ("Cancelled", "Nothing heard - skipped") shows them a moment."""
     if state == "error":
-        return "error", (detail or "Error")[:120]
-    return _NOTCH_EVENTS.get(state)
+        return "error", (detail or "Error")[:60]
+    if state == "idle" and detail:
+        return "done", detail[:60]
+    return _NOTCH_STATES.get(state)
 
 
 class Notch:
-    """Talks to NotchPixel's loopback endpoint from ONE daemon thread: send()
-    can never delay the hotkey path, and states arrive in order. With a thread
-    per post, the `end` of a short tap could overtake its `working` and leave
-    "Listening" stuck on the island."""
+    """Streams DialFlow's state and mic level to Dynamic Island (POST /voice)
+    from ONE daemon thread: send() can never delay the hotkey path, and states
+    arrive in order. With a thread per post, the `end` of a short tap could
+    overtake its `listening` and leave the wave stuck on the island."""
 
-    def __init__(self, port=NOTCH_PORT, on_down=None):
-        self.url = f"http://127.0.0.1:{port}/agent"
-        self.notify_url = f"http://127.0.0.1:{port}/notify"
-        self.on_down = on_down
+    def __init__(self, port=NOTCH_PORT, on_down=None, level=lambda: 0.0,
+                 mode=lambda: "dictate", on_action=lambda a: None,
+                 undo_ok=lambda: False, undo_s=10):
+        self.url = f"http://127.0.0.1:{port}/voice"
+        self.status_url = f"http://127.0.0.1:{port}/status"
+        self.on_down, self.level, self.mode = on_down, level, mode
+        self.on_action, self.undo_ok, self.undo_s = on_action, undo_ok, undo_s
         self.ok_at = 0.0
-        self._clear_at = 0
-        self._held_notice = ""
         self._http = requests.Session()
         self._http.trust_env = False    # loopback must never go via a proxy
         self._q = queue.Queue()
-        # clears a row a crash left behind, and is the first liveness check
+        # clears a wave a crash left behind, and is the first liveness check
         self._q.put(("end", ""))
         threading.Thread(target=self._run, daemon=True).start()
 
@@ -996,14 +1036,6 @@ class Notch:
 
     def alive(self):
         return time.time() - self.ok_at < NOTCH_FRESH_S
-
-    def _ask(self, method, **kw):
-        """The island's response, or None if it did not answer. Never raises."""
-        try:
-            return self._http.request(method, self.url,
-                                      timeout=NOTCH_TIMEOUT_S, **kw)
-        except Exception:
-            return None
 
     def _mark(self, ok):
         # ponytail: one miss counts as down, so a loopback call over 300ms
@@ -1018,39 +1050,70 @@ class Notch:
                 except Exception:
                     logging.exception("notch fallback failed")
 
-    def _notice(self, body):
-        """Opens the bubble. Best effort: the row and liveness don't depend on it."""
+    def _post(self, body):
         try:
-            self._http.post(self.notify_url, data="{}", timeout=NOTCH_TIMEOUT_S,
-                            params={"title": "DialFlow", "body": body})
+            r = self._http.post(self.url, json={"source": "dialflow", **body},
+                                timeout=NOTCH_TIMEOUT_S)
+            self._mark(r.ok)
         except Exception:
-            pass
+            self._mark(False)
+            return
+        if r.status_code == 200:
+            try:
+                action = r.json().get("action")
+            except ValueError:
+                action = None
+            if action:
+                # its own thread: undo starts a whole take, the queue must keep moving
+                threading.Thread(target=self._act, args=(action,), daemon=True).start()
+
+    def _act(self, action):
+        try:
+            self.on_action(action)
+        except Exception:
+            logging.exception("island button %s failed", action)
+
+    def _probe(self):
+        try:
+            self._mark(self._http.get(self.status_url,
+                                      timeout=NOTCH_TIMEOUT_S).ok)
+        except Exception:
+            self._mark(False)
 
     def _run(self):
+        state, label, clear_at, actions = "end", "", 0.0, []
         while True:
+            wait = (1 / NOTCH_LEVEL_HZ if state == "listening"
+                    else NOTCH_PROBE_S if state == "end" else NOTCH_BUSY_S)
             try:
-                event, detail = self._q.get(
-                    timeout=NOTCH_NOTICE_EVERY_S if self._held_notice
-                    else NOTCH_PROBE_S)
+                state, label = self._q.get(timeout=wait)
+                actions = list(_NOTCH_ACTIONS.get(state, []))
+                clear_at = 0.0
+                if state == "error":
+                    clear_at = time.time() + NOTCH_ERROR_HOLD_S
+                elif state == "done":
+                    # a cancelled take can still be finished: Undo for as long as it can
+                    undo = label == "Cancelled" and self.undo_ok()
+                    actions = ["undo", "open"] if undo else []
+                    clear_at = time.time() + (self.undo_s if undo else NOTCH_NOTE_S)
             except queue.Empty:
-                if self._held_notice:
-                    self._notice(self._held_notice)
+                if clear_at and time.time() >= clear_at:
+                    state, label, clear_at = "end", "", 0.0
+                elif state == "end":
+                    self._probe()
                     continue
-                if not self._clear_at or time.time() < self._clear_at:
-                    # any answer counts: GET /agent is a 400, and leaves no row
-                    self._mark(self._ask("GET") is not None)
-                    continue
-                event, detail = "end", ""
-            self._clear_at = (time.time() + NOTCH_ERROR_HOLD_S
-                              if event == "error" else 0)
-            r = self._ask("POST", data="{}", params={
-                "source": "custom", "name": "DialFlow", "session": "dialflow",
-                "event": event, "detail": detail or None})
-            self._mark(r is not None and r.ok)
-            # Only Listening is held open: its length is up to the speaker.
-            self._held_notice = detail if event == "working" else ""
-            if detail and self.alive():
-                self._notice(detail)
+            if state == "end":
+                self._post({"state": "end"})
+                continue
+            body = {"state": state, "label": label, "mode": self.mode(),
+                    "actions": actions,
+                    "sub": "Esc cancels" if state in ("listening", "working") else ""}
+            if state == "listening":
+                try:
+                    body["level"] = round(float(self.level()), 3)
+                except Exception:
+                    pass
+            self._post(body)
 
 
 class Settings(dict):
@@ -1239,6 +1302,86 @@ def _match_snippet(text, snippets):
     return None
 
 
+# ---- live transcription: a long take is transcribed WHILE he talks ----
+# Measured 2026-11-27 from history.json: a 4-5 min take waited 23-33s after the
+# key came up, mostly Whisper over the whole take (299s audio = 16.6s). Pieces
+# cut at pauses and transcribed during the take leave only the tail for the end.
+LIVE_STEP_S = 20         # a piece about every 20s of speech
+LIVE_SEARCH_S = 4        # the cut lands on the quietest 20ms of the last 4s
+LIVE_MIN_S = 8           # never a piece shorter than this
+
+
+class LiveAsr:
+    """Transcribes a take with the local model while it is being recorded.
+    feed() gets every mic block (audio thread); a worker cuts a piece at a
+    pause every LIVE_STEP_S and transcribes it. finish() returns the pieces'
+    text and how many samples they cover, so only the rest needs Whisper
+    after the key comes up - or None, and the caller does the whole take as
+    before. Never the only copy of the audio: the take is recorded as usual."""
+
+    TICK_S = 1.0             # how often the worker looks for a piece to cut
+
+    def __init__(self, lang, enhance, asr=None):
+        self.lang, self.enhance = lang, enhance
+        self.asr = asr or LOCAL_ASR
+        self.lock = threading.Lock()
+        self.blocks, self.n = [], 0
+        self.pieces, self.cut = [], 0
+        self.failed = False
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True,
+                                       name="live-asr")
+        self.thread.start()
+
+    def feed(self, block):
+        with self.lock:
+            self.blocks.append(block)
+            self.n += len(block)
+
+    def stop(self):
+        self.done.set()
+
+    def finish(self, timeout=30):
+        """Waits for a piece still being transcribed. (pieces, samples) or None."""
+        self.done.set()
+        self.thread.join(timeout)
+        if self.thread.is_alive() or self.failed:
+            return None
+        return list(self.pieces), self.cut
+
+    def _run(self):
+        step, win = LIVE_STEP_S * SAMPLE_RATE, SAMPLE_RATE // 50
+        while not self.done.wait(self.TICK_S):
+            if self.n - self.cut < step:
+                continue
+            with self.lock:
+                audio = np.concatenate(self.blocks).flatten()
+            # the quietest 20ms near the end: a pause, not mid-word
+            lo = max(self.cut + LIVE_MIN_S * SAMPLE_RATE,
+                     len(audio) - LIVE_SEARCH_S * SAMPLE_RATE)
+            band = audio[lo:len(audio) - SAMPLE_RATE // 5]
+            if len(band) < win:
+                continue
+            rms = np.sqrt(np.mean(band[: len(band) // win * win]
+                                  .reshape(-1, win) ** 2, axis=1))
+            pos = lo + int(np.argmin(rms)) * win
+            piece = audio[self.cut:pos]
+            # No _speech_present gate here: it is tuned for whole takes, and
+            # his mic is quiet enough that 20s stretches of real speech peak
+            # under it (rms ~0.004 vs 0.008, measured 11-27). Whisper's own VAD
+            # (vad_filter) drops the silence instead.
+            try:
+                if self.enhance:
+                    piece = _enhance_audio(piece)
+                text = self.asr.transcribe(piece, self.lang) or ""
+            except Exception:
+                logging.exception("live ASR piece failed - whole take at the end")
+                self.failed = True
+                return
+            self.pieces.append(text.strip())
+            self.cut = pos
+
+
 class Engine:
     """Recording + transcription + optional AI cleanup. UI-agnostic."""
 
@@ -1258,6 +1401,8 @@ class Engine:
         self.language = settings.get("language", "auto")
         self.recording = False
         self.frames = queue.Queue()
+        self._live = None           # LiveAsr of the take being recorded
+        self._live_for = {}         # id(take audio) -> (LiveAsr, length), for _asr_audio
         self.stream = None
         self.started_at = None
         self.level = 0.0
@@ -1323,6 +1468,9 @@ class Engine:
                         # started_at is None until the first take ever runs
                         "secs": time.time() - (getattr(self, "started_at", None)
                                                or time.time())}
+            if self._live is not None:
+                self._live.stop()
+                self._live = None
             if was:
                 self.recording = False
                 self.level = 0.0
@@ -1422,6 +1570,9 @@ class Engine:
     def _audio_callback(self, indata, frames_count, time_info, status):
         if self.recording:
             self.frames.put(indata.copy())
+            live = self._live
+            if live is not None:
+                live.feed(indata[:, 0].copy())
             self.level = self._meter_level(
                 float(np.sqrt(np.mean(indata ** 2))))
             # Too-loud is measured on the RAW signal. The meter above is
@@ -1590,6 +1741,13 @@ class Engine:
                 # makes EVERY later recording abort the instant it starts.
                 self._play(self.start_wav, block=True)
                 self.frames = queue.Queue()
+                # Live transcription (local engine): created BEFORE the stream
+                # starts so its sample count lines up with the take's.
+                self._live_for.clear()
+                if self.settings.get("asr_engine", "local") == "local" \
+                        and self.settings.get("live_asr", True):
+                    self._live = LiveAsr(self.language,
+                                         self.settings.get("audio_enhance", True))
                 self.stream = sd.InputStream(
                     samplerate=SAMPLE_RATE, channels=1, dtype="float32",
                     device=self._resolve_device(),
@@ -1598,6 +1756,9 @@ class Engine:
                 self.stream.start()
             except Exception as e:
                 logging.exception("recording start failed")
+                if self._live is not None:
+                    self._live.stop()
+                    self._live = None
                 self._starting = False
                 self._want_stop = False
                 self.mode = "dictate"
@@ -1648,6 +1809,7 @@ class Engine:
                     self._want_stop = True
                 return
             self.recording = False
+            live, self._live = self._live, None
             self.level = 0.0
             self.stream.stop()
             self.stream.close()
@@ -1658,6 +1820,8 @@ class Engine:
                 chunks.append(self.frames.get())
             mode, self.mode = self.mode, "dictate"
             raw_once, self._raw_once = self._raw_once, False
+            if live is not None:
+                live.stop()      # the worker gets it back below, if the take goes on
             if not chunks or elapsed < 0.3:
                 self.on_state("idle", "Too short â€” ignored")
                 return
@@ -1672,6 +1836,8 @@ class Engine:
                     audio = _enhance_audio(audio)
                 except Exception:
                     logging.exception("audio enhance failed â€” using raw")
+            if live is not None:
+                self._live_for[id(audio)] = (live, len(audio))
             self.on_state("transcribing", "")
             # snapshot EVERYTHING the worker needs â€” a second recording
             # started mid-transcription must not swap state under it
@@ -1806,7 +1972,9 @@ class Engine:
                 if on_progress:
                     on_progress(1, 1)
                 t0 = time.time()
-                text = LOCAL_ASR.transcribe(audio, lang)
+                text = self._live_text(audio, lang)
+                if text is None:
+                    text = LOCAL_ASR.transcribe(audio, lang)
                 logging.info("local ASR: %.0fs audio in %.1fs on %s",
                              len(audio) / SAMPLE_RATE, time.time() - t0,
                              LOCAL_ASR.device)
@@ -1869,6 +2037,24 @@ class Engine:
         else:
             self._last_partial = None
         return out, None
+
+    def _live_text(self, audio, lang):
+        """The take's text from its live pieces plus a transcribed tail, or
+        None when there is no usable live session for exactly this audio."""
+        live, n = self._live_for.pop(id(audio), (None, 0))
+        if live is None or n != len(audio):
+            return None
+        got = live.finish()
+        if not got or not 0 < got[1] <= len(audio):
+            return None
+        pieces, cut = got
+        tail = audio[cut:]
+        tail_text = ""
+        if len(tail) > SAMPLE_RATE * 3 // 10:      # no _speech_present: see LiveAsr._run
+            tail_text = LOCAL_ASR.transcribe(tail, lang) or ""
+        logging.info("live ASR: %d pieces done while talking, %.0fs tail at the end",
+                     len(pieces), len(tail) / SAMPLE_RATE)
+        return " ".join(p for p in [*pieces, tail_text.strip()] if p)
 
     def _keep_audio(self, wav_bytes, t0):
         """Persist the take BEFORE any network I/O â€” a failed upload must
@@ -2365,10 +2551,46 @@ class Engine:
             logging.info("text jobs run on your Claude plan via %s", CLAUDE_CLI)
         return (out.get("result") or "").strip() or None
 
+    def _chat_openai(self, prompt, key):
+        """One cleanup on his own OpenAI key (the one Kiko uses): ~1s against
+        ~4s through `claude -p` (measured 11-27). None on any failure, and the
+        caller falls back to the Claude plan."""
+        t0 = time.time()
+        try:
+            r = self._http.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                json={"model": OPENAI_CLEAN_MODEL, "temperature": 0.1,
+                      "max_tokens": 4000,
+                      "messages": [{"role": "system", "content":
+                                    "You rewrite text exactly as the "
+                                    "instructions say. Reply with only the "
+                                    "resulting text."},
+                                   {"role": "user", "content": prompt}]},
+                timeout=20)
+        except requests.RequestException:
+            logging.exception("openai cleanup failed")
+            return None
+        if not r.ok:
+            logging.warning("openai cleanup: HTTP %s", r.status_code)
+            return None
+        try:
+            out = r.json()["choices"][0]["message"]["content"].strip()
+        except (ValueError, KeyError, IndexError, AttributeError):
+            return None
+        logging.info("openai cleanup (%s) in %.1fs", OPENAI_CLEAN_MODEL,
+                     time.time() - t0)
+        return out or None
+
     def _chat(self, prompt):
         claude_key = os.environ.get("ANTHROPIC_API_KEY")
         if claude_key:
             return self._chat_claude(prompt, claude_key)
+        openai_key = _personal_openai_key()
+        if openai_key:
+            out = self._chat_openai(prompt, openai_key)
+            if out is not None:
+                return out
         if CLAUDE_CLI:
             out = self._chat_cli(prompt)
             if out is not None:
@@ -3289,7 +3511,13 @@ class DialFlow:
 
     def _boot_engine(self, key):
         if self.settings.get("notch_mode", True):
-            self.notch = Notch(on_down=self._notch_down)
+            self.notch = Notch(
+                on_down=self._notch_down,
+                level=lambda: self.engine.level if self.engine else 0.0,
+                mode=lambda: getattr(self.engine, "mode", "dictate"),
+                on_action=self._island_button,
+                undo_ok=lambda: bool(self.engine and self.engine.undo_available()),
+                undo_s=Engine.UNDO_WINDOW_S)
         self.engine = Engine(key, self.settings, self._on_state,
                              self._on_transcript, self._on_language,
                              self._keep_cancelled_take, self._last_text,
@@ -3775,6 +4003,11 @@ class DialFlow:
 
     def pill_open(self):
         self._show_main()
+
+    def _island_button(self, action):
+        """A button on Dynamic Island: the same as the bar's."""
+        {"cancel": self.pill_cancel, "open": self.pill_open,
+         "undo": self.pill_undo}.get(action, lambda: None)()
 
     def pill_ready(self):
         """The bar's page has loaded and is asking for its state.
